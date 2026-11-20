@@ -94,8 +94,8 @@ ACODEC_BY_LABEL = dict(AUDIO_CODECS)
 ABITRATES = [MATCH, "64k", "96k", "128k", "160k", "192k", "256k", "320k"]
 SAMPLE_RATES = [MATCH, "22050", "32000", "44100", "48000"]
 CHANNELS = [MATCH, "Mono (1)", "Stereo (2)", "5.1 (6)"]
-CONTAINERS = [MATCH, "mp4", "mkv", "mov", "avi", "wmv", "webm", "ts"]
-KNOWN_CONT = {"mp4", "m4v", "mov", "mkv", "avi", "wmv", "webm", "ts"}
+CONTAINERS = [MATCH, "mp4", "mkv", "mov", "avi", "wmv", "webm", "ts", "mxf"]
+KNOWN_CONT = {"mp4", "m4v", "mov", "mkv", "avi", "wmv", "webm", "ts", "mxf"}
 
 DEFAULT_PROFILE = "Match Source - cắt chính xác frame"   # profile chọn sẵn mỗi lần mở app
 
@@ -138,6 +138,7 @@ CONTAINER_V = {
     "webm": {"vp8", "vp9", "av1"},
     "wmv": {"wmv1", "wmv2", "wmv3", "vc1", "msmpeg4v3"},
     "ts": {"h264", "hevc", "mpeg2video", "av1"},
+    "mxf": {"mpeg2video", "dnxhd", "h264", "mjpeg"},
 }
 CONTAINER_A = {
     "mp4": {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"},
@@ -148,6 +149,7 @@ CONTAINER_A = {
     "webm": {"opus", "vorbis"},
     "wmv": {"wmav1", "wmav2", "wmapro", "wmavoice", "mp3"},
     "ts": {"aac", "mp3", "ac3", "eac3", "mp2", "opus"},
+    "mxf": {"pcm_s16le", "pcm_s24le", "pcm_s32le", "mp2"},
 }
 EQUIV_V = {"h264": "libx264", "hevc": "libx265", "vp9": "libvpx-vp9", "vp8": "libvpx", "av1": "libsvtav1",
            "mpeg4": "mpeg4", "mpeg2video": "mpeg2video", "prores": "prores_ks",
@@ -555,7 +557,7 @@ def build_command(info, src_path, out_path, start, end, S, copy_start=None):
             else:
                 enc = EQUIV_V.get(v["codec"], "libx264")
                 if cv is not None and enc_family(enc) not in cv:
-                    enc = "libvpx-vp9" if cont == "webm" else "wmv2" if cont == "wmv" else "libx264"
+                    enc = "libvpx-vp9" if cont == "webm" else "wmv2" if cont == "wmv" else "mpeg2video" if cont == "mxf" else "libx264"
             cmd += ["-c:v", enc] + quality_args(enc, spec, v["br"]) + preset_args(enc, S["preset"])
             if filters:
                 cmd += ["-vf", ",".join(filters)]
@@ -594,7 +596,7 @@ def build_command(info, src_path, out_path, start, end, S, copy_start=None):
                 else:
                     enc = EQUIV_A.get(a["codec"], "aac")
                     if ca is not None and ENC_FAMILY_A.get(enc, enc) not in ca:
-                        enc = "libopus" if cont == "webm" else "libmp3lame" if cont == "avi" else "wmav2" if cont == "wmv" else "aac"
+                        enc = "libopus" if cont == "webm" else "libmp3lame" if cont == "avi" else "wmav2" if cont == "wmv" else "pcm_s16le" if cont == "mxf" else "aac"
                 cmd += ["-c:a", enc]
                 if not enc.startswith("pcm") and enc != "flac":
                     if abr != MATCH:
@@ -693,7 +695,7 @@ def build_join_command(clips, out_path, S, graph_path):
     # --- video
     enc = ENC_BY_LABEL.get(S["vcodec"]) or EQUIV_V.get(fv["codec"], "libx264")
     if cv is not None and enc_family(enc) not in cv:
-        enc = "libvpx-vp9" if cont == "webm" else "wmv2" if cont == "wmv" else "libx264"
+        enc = "libvpx-vp9" if cont == "webm" else "wmv2" if cont == "wmv" else "mpeg2video" if cont == "mxf" else "libx264"
     cmd += ["-c:v", enc] + quality_args(enc, spec, fv["br"]) + preset_args(enc, S["preset"])
     if pix:
         cmd += ["-pix_fmt", pix]
@@ -706,7 +708,7 @@ def build_join_command(clips, out_path, S, graph_path):
         if not aenc:
             aenc = EQUIV_A.get(fa["codec"], "aac")
             if ca is not None and ENC_FAMILY_A.get(aenc, aenc) not in ca:
-                aenc = "libopus" if cont == "webm" else "libmp3lame" if cont == "avi" else "wmav2" if cont == "wmv" else "aac"
+                aenc = "libopus" if cont == "webm" else "libmp3lame" if cont == "avi" else "wmav2" if cont == "wmv" else "pcm_s16le" if cont == "mxf" else "aac"
         cmd += ["-c:a", aenc]
         if not aenc.startswith("pcm") and aenc != "flac":
             abr = S["abitrate"].strip()
@@ -1423,7 +1425,7 @@ class App:
         s, e = it.clip_range() if it.info else (0, 0)
         ln = fmt_tc(e - s) if it.info and (it.tin is not None or it.tout is not None) else ("(cả file)" if it.info else "")
         suffix = self.suffix_var.get() if hasattr(self, "suffix_var") else "_cut"
-        out = it.out_name or os.path.splitext(it.name)[0] + suffix
+        out = (it.out_name or os.path.splitext(it.name)[0]) + suffix
         return (no if no is not None else "", it.name, out, dur, fmt_tc(it.tin) if it.tin is not None else "",
                 fmt_tc(it.tout) if it.tout is not None else "", ln, it.status)
 
@@ -1829,7 +1831,7 @@ class App:
             return
         ext = resolve_container(self.current_settings(), it.path)
         auto = os.path.splitext(it.name)[0] + self.suffix_var.get()
-        self.name_hint.set(f"→ {it.out_name}.{ext}" if it.out_name else f"Để trống = tự đặt: {auto}.{ext}")
+        self.name_hint.set(f"→ {it.out_name}{self.suffix_var.get()}.{ext}" if it.out_name else f"Để trống = tự đặt: {auto}.{ext}")
 
     def commit_name(self):
         it = self.items.get(self.name_iid) if self.name_iid else None
@@ -2286,7 +2288,7 @@ class App:
             folder = os.path.dirname(it.path) if same_dir else out_dir
             cont = resolve_container(S, it.path)
             if it.out_name:
-                out_path = unique_path(folder, it.out_name, "", cont)
+                out_path = unique_path(folder, it.out_name, suffix, cont)
             else:
                 out_path = unique_path(folder, os.path.splitext(it.name)[0], suffix, cont)
             kf = None
