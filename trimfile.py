@@ -12,19 +12,28 @@ TrimFile - Cắt video hàng loạt bằng ffmpeg.
 Chỉ dùng thư viện chuẩn của Python (Tkinter). ffmpeg/ffprobe/ffplay lấy từ cùng thư mục.
 """
 import ctypes
+import io
 import json
+import math
 import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import wave
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+
+try:
+    import winsound
+except ImportError:          # không phải Windows
+    winsound = None
 
 APP_NAME = "Trim file"
 APP_VERSION = "1.1"
@@ -175,7 +184,8 @@ GUIDE_TEXT = f"""# CÁCH DÙNG NHANH
    Hoặc gõ timecode HH:MM:SS:FF ({TC_FPS} frame = 1 giây) vào ô In / Out / Duration:
       • nhập In + Out  → Duration tự tính
       • nhập In + Duration → Out tự điền
-   Lưu ý: "1:07" là 1 giây 7 frame. Muốn 1 phút 7 giây hãy gõ "1:07:00" (hoặc "67"). Gõ không có dấu ":" là số giây.
+   Lưu ý: "1:07" là 1 giây 7 frame. Muốn 1 phút 7 giây hãy gõ "1:07:00" hoặc chỉ gõ số "107" rồi Enter.
+   Gõ toàn chữ số (không có dấu ":") thì bỏ qua frame, đọc từ phải sang: 2 số cuối = giây, 2 số trước = phút, 2 số trước nữa = giờ. Ví dụ "1005" = 10:05:00 (10 phút 5 giây), "10500" = 1 giờ 5 phút, "45" = 45 giây.
    File chưa đặt In/Out sẽ được xử lý toàn bộ file.
 
 3. CHỌN THÔNG SỐ FILE THÀNH PHẨM
@@ -189,7 +199,7 @@ GUIDE_TEXT = f"""# CÁCH DÙNG NHANH
    Chương trình cắt lần lượt từ trên xuống dưới, xem tiến độ ở cột "Trạng thái" và thanh tiến độ. Bấm "Dừng" để ngắt. Xong bấm "Mở thư mục kết quả".
 
 # GHÉP NHIỀU ĐOẠN (JOIN)
-Đặt Mark In/Out cho từng file, chọn từ 2 file trở lên (Ctrl+click hoặc Shift+click), bấm "Join files". Các đoạn được ghép thành 1 file theo thứ tự từ trên xuống trong danh sách (dùng ▲ Lên / ▼ Xuống để đổi thứ tự). Hộp xác nhận có ô "Tên file ra" để đặt tên file join (để trống = tên file đầu + hậu tố _join). Join luôn encode lại video; "Match Source" lấy theo file đầu tiên.
+Đặt Mark In/Out cho từng file, chọn từ 2 file trở lên (Ctrl+click hoặc Shift+click), bấm "Join files". Các đoạn được ghép thành 1 file theo thứ tự từ trên xuống trong danh sách (dùng ▲ Lên / ▼ Xuống để đổi thứ tự). Hộp xác nhận có ô "Tên file ra" để đặt tên file join (để trống = tên file đầu). Tên file join cũng được gắn "Hậu tố tên file" như khi cắt (mặc định _cut). Join luôn encode lại video; "Match Source" lấy theo file đầu tiên.
 
 # CẮT NHANH (COPY) VÀ KEYFRAME
 Dùng profile "Match Source - cắt nhanh (copy)" khi cần cắt rất nhanh và chấp nhận điểm vào chỉ rơi đúng tại keyframe (file .wmv thường cách nhau khoảng 5-6 giây).
@@ -200,6 +210,7 @@ Dùng profile "Match Source - cắt nhanh (copy)" khi cần cắt rất nhanh v�
 
 # PHÍM TẮT
 Space = Play / Pause          I / O = Mark In / Mark Out
+Nút ◀ 10s / 5s / 1s / 1f và 1f / 1s / 5s / 10s ▶ dưới thanh timeline: bấm = tua 1 lần, GIỮ chuột = tua liên tục.
 ← / → = lùi / tới 1 frame      Shift + ←/→ = ±1 giây      Ctrl + ←/→ = ±10 giây
 Home / End = nhảy tới In / Out   Delete = xoá file đang chọn      F1 = mở hướng dẫn này
 
@@ -208,6 +219,7 @@ Home / End = nhảy tới In / Out   Delete = xoá file đang chọn      F1 = m
 • Profile "cắt chính xác frame": encode lại video (cùng codec và bitrate với file gốc) nên đúng từng frame nhưng chậm hơn.
 • Đổi size / bitrate / frame rate / codec… cũng khiến chương trình encode lại video.
 • Preview chỉ để chọn điểm cắt, có tiếng khi Play (bật/tắt và chỉnh âm lượng ở ô 🔊 Tiếng).
+• Xong việc (cắt hoặc join) chương trình phát tiếng "ting".
 • Gặp lỗi: xem cột "Trạng thái" và file trimfile_error.log cạnh chương trình.
 
 {APP_TITLE}"""
@@ -228,10 +240,13 @@ def fmt_tc(t):
 
 def parse_tc(text):
     """'HH:MM:SS:FF' (có thể gõ ngắn, tính từ phải sang: FF, SS, MM, HH) -> giây.
-    Không có dấu ':' thì hiểu là số giây ('90' hoặc '12.5'). Sai định dạng -> None."""
+    Chỉ gõ chữ số (vd '1005') -> bỏ qua frame, đọc từ phải sang: 2 số cuối = giây, 2 số trước = phút,
+    phần còn lại = giờ ('1005' = 10:05:00 = 10 phút 5 giây). Số thập phân ('12.5') = số giây. Sai định dạng -> None."""
     text = (text or "").strip().replace(";", ":").replace(",", ".")
     if not text:
         return None
+    if text.isascii() and text.isdigit():
+        return int(text[:-4] or 0) * 3600 + int(text[-4:-2] or 0) * 60 + int(text[-2:])
     try:
         if ":" not in text:
             v = float(text)
@@ -317,6 +332,45 @@ def resolve_container(S, src_path):
         return c
     e = ext_of(src_path)
     return e if e in KNOWN_CONT else "mkv"
+
+
+_TING_WAV = []
+
+
+def _ting_wav():
+    """Tiếng 'ting' (hai nốt cao, tắt dần) dạng WAV trong bộ nhớ, tạo 1 lần."""
+    if not _TING_WAV:
+        rate = 44100
+        total = rate
+        samples = [0.0] * total
+        for freq, start, length in ((1318.5, 0.0, 0.5), (1760.0, 0.14, 0.85)):
+            i0 = int(start * rate)
+            for i in range(int(length * rate)):
+                if i0 + i >= total:
+                    break
+                t = i / rate
+                env = math.exp(-5.0 * t) * min(1.0, i / (0.004 * rate))
+                samples[i0 + i] += env * (math.sin(2 * math.pi * freq * t) + 0.25 * math.sin(4 * math.pi * freq * t))
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"".join(struct.pack("<h", int(max(-1.0, min(1.0, v * 0.45)) * 32767)) for v in samples))
+        _TING_WAV.append(buf.getvalue())
+    return _TING_WAV[0]
+
+
+def play_ting(root=None):
+    """Phát tiếng ting báo xong việc (không chặn giao diện)."""
+    try:
+        if winsound is not None:
+            winsound.PlaySound(_ting_wav(), winsound.SND_MEMORY | winsound.SND_ASYNC)
+            return
+    except Exception:
+        pass
+    if root is not None:
+        root.bell()
 
 
 def run_quiet(cmd, **kw):
@@ -875,8 +929,9 @@ class App:
         self.root = root
         root.title(APP_TITLE)
         self.sf = max(root.winfo_fpixels("1i") / 96.0, 1.0)
-        root.geometry(f"{self.px(1280)}x{self.px(880)}")
-        root.minsize(self.px(1100), self.px(740))
+        root.geometry(f"{min(self.px(1280), root.winfo_screenwidth() - 40)}x"
+                      f"{min(self.px(880), root.winfo_screenheight() - 100)}")
+        root.minsize(self.px(900), self.px(600))
         style = ttk.Style()
         for th in ("vista", "clam"):
             if th in style.theme_names():
@@ -1017,7 +1072,7 @@ class App:
         root.rowconfigure(2, weight=1)
 
         # --- thanh công cụ
-        bar = ttk.Frame(root, padding=(8, 8, 8, 2))
+        bar = ttk.Frame(root, padding=(8, 6, 8, 2))
         bar.grid(row=0, column=0, sticky="ew")
         self.list_buttons = []
         for text, cmd in (("➕ Thêm file…", self.add_files), ("📁 Thêm thư mục…", self.add_folder),
@@ -1027,27 +1082,33 @@ class App:
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=2)
             self.list_buttons.append(b)
-        ttk.Button(bar, text="❓ Hướng dẫn sử dụng", command=self.show_help).pack(side="right", padx=2)
         jb = ttk.Button(bar, text="🔗 Join files", style="Accent.TButton", command=self.start_join)
         jb.pack(side="left", padx=(14, 2))
         self.list_buttons.append(jb)
+        ttk.Button(bar, text="❓ Hướng dẫn", command=self.show_help).pack(side="right", padx=2)
+        self.sel_total_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self.sel_total_var, foreground="#0b4a8f",
+                  font=("Segoe UI", 9, "bold")).pack(side="right", padx=10)
 
-        # --- danh sách
-        lf = ttk.Frame(root, padding=(8, 2))
-        lf.grid(row=1, column=0, sticky="ew")
+        # --- vùng chính: kéo thanh ngang để đổi chiều cao danh sách / xem trước
+        vpane = ttk.PanedWindow(root, orient="vertical")
+        vpane.grid(row=2, column=0, sticky="nsew", padx=8, pady=(2, 0))
+
+        lf = ttk.Frame(vpane)
         lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
         cols = ("no", "name", "out", "dur", "tin", "tout", "len", "status")
-        self.tree = ttk.Treeview(lf, columns=cols, show="headings", height=7, selectmode="extended")
+        self.tree = ttk.Treeview(lf, columns=cols, show="headings", height=4, selectmode="extended")
         heads = (("no", "#", 36, "center"), ("name", "Tên file", 300, "w"), ("out", "Tên file ra", 230, "w"),
                  ("dur", "Thời lượng", 100, "center"),
                  ("tin", "Mark In", 105, "center"), ("tout", "Mark Out", 105, "center"),
                  ("len", "Độ dài clip", 105, "center"), ("status", "Trạng thái", 240, "w"))
         for c, t, w, anc in heads:
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=self.px(w), anchor=anc, stretch=(c == "name"))
+            self.tree.column(c, width=self.px(w), anchor=anc, stretch=(c in ("name", "status")))
         sb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.grid(row=0, column=0, sticky="ew")
+        self.tree.grid(row=0, column=0, sticky="nsew")
         sb.grid(row=0, column=1, sticky="ns")
         self.tree.tag_configure("done", foreground="#1a7f37")
         self.tree.tag_configure("error", foreground="#cf222e")
@@ -1056,24 +1117,25 @@ class App:
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
         self.tree.bind("<space>", lambda e: (self.toggle_play(), "break")[1])
 
-        # --- giữa: preview + thông số
-        mid = ttk.Frame(root, padding=(8, 4))
-        mid.grid(row=2, column=0, sticky="nsew")
-        mid.columnconfigure(0, weight=1)
-        mid.rowconfigure(0, weight=1)
-        self._build_preview(mid)
-        self._build_settings(mid)
+        # xem trước (co dãn) | thông số (cố định bề rộng, kéo được)
+        hpane = ttk.PanedWindow(vpane, orient="horizontal")
+        pf = self._build_preview(hpane)
+        sf = self._build_settings(hpane)
+        hpane.add(pf, weight=1)
+        hpane.add(sf, weight=0)
+
+        vpane.add(lf, weight=0)
+        vpane.add(hpane, weight=1)
 
         # --- đầu ra + Start
         self._build_output(root)
 
     def _build_preview(self, parent):
-        pf = ttk.LabelFrame(parent, text=" Xem trước & Mark In / Mark Out ", padding=6)
-        pf.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        pf = ttk.LabelFrame(parent, text=" Xem trước & Mark In / Mark Out ", padding=4)
         pf.columnconfigure(0, weight=1)
         pf.rowconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(pf, bg="black", highlightthickness=0, width=self.px(560), height=self.px(300))
+        self.canvas = tk.Canvas(pf, bg="black", highlightthickness=0, width=self.px(320), height=self.px(180))
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.img_id = self.canvas.create_image(0, 0, anchor="center")
         self.msg_id = self.canvas.create_text(0, 0, fill="#aaa", font=("Segoe UI", 11),
@@ -1081,49 +1143,59 @@ class App:
         self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<Button-1>", lambda e: (self.canvas.focus_set(), self.toggle_play()))
 
+        # thông tin file (trái) + timecode (phải)
+        info = ttk.Frame(pf)
+        info.grid(row=1, column=0, sticky="ew", pady=(2, 0))
         self.info_var = tk.StringVar(value="")
-        ttk.Label(pf, textvariable=self.info_var, style="Hint.TLabel").grid(row=1, column=0, sticky="w", pady=(4, 0))
-
-        self.timeline = Timeline(pf, self, height=self.px(44))
-        self.timeline.grid(row=2, column=0, sticky="ew", pady=(2, 0))
-
-        ctl = ttk.Frame(pf)
-        ctl.grid(row=3, column=0, sticky="ew", pady=(4, 0))
-        self.play_btn = ttk.Button(ctl, text="▶ Play", width=9, command=self.toggle_play)
-        self.play_btn.pack(side="left", padx=2)
-        for text, fn in (("◀ 1f", lambda: self.step(-1)), ("1f ▶", lambda: self.step(1)),
-                         ("◀◀ 1s", lambda: self.jump(-1)), ("1s ▶▶", lambda: self.jump(1))):
-            ttk.Button(ctl, text=text, width=7, command=fn).pack(side="left", padx=2)
         self.time_var = tk.StringVar(value="00:00:00:00 / 00:00:00:00")
-        ttk.Label(ctl, textvariable=self.time_var, font=("Consolas", 11)).pack(side="left", padx=12)
+        ttk.Label(info, textvariable=self.time_var, font=("Consolas", 11)).pack(side="right")
+        ttk.Label(info, textvariable=self.info_var, style="Hint.TLabel").pack(side="left")
+
+        self.timeline = Timeline(pf, self, height=self.px(40))
+        self.timeline.grid(row=2, column=0, sticky="ew")
+
+        # hàng điều khiển: Play + tua + tiếng
+        ctl = ttk.Frame(pf)
+        ctl.grid(row=3, column=0, sticky="ew", pady=(2, 0))
+        self.play_btn = ttk.Button(ctl, text="▶ Play", width=8, command=self.toggle_play)
+        self.play_btn.pack(side="left", padx=2)
+        # (nhãn, độ dời giây hoặc hàm trả về giây, seek nhanh?) - bấm = 1 lần, giữ chuột = tua liên tục
+        for text, delta, fast in (("◀ 10s", -10, True), ("◀ 5s", -5, True), ("◀ 1s", -1, True),
+                                  ("◀ 1f", lambda: -self._frame_step(), False),
+                                  ("1f ▶", lambda: self._frame_step(), False),
+                                  ("1s ▶", 1, True), ("5s ▶", 5, True), ("10s ▶", 10, True)):
+            self._hold_button(ctl, text, delta, fast, width=6).pack(side="left", padx=1)
         self.audio_on = tk.BooleanVar(value=self.config.get("audio_on", True))
         self.volume = tk.DoubleVar(value=self.config.get("volume", 80))
         if FFPLAY:
-            vol = ttk.Scale(ctl, from_=0, to=100, variable=self.volume, length=self.px(90))
-            vol.pack(side="right", padx=(2, 6))
+            vol = ttk.Scale(ctl, from_=0, to=100, variable=self.volume, length=self.px(80))
+            vol.pack(side="right", padx=(2, 4))
             vol.bind("<ButtonRelease-1>", lambda e: self._audio_changed())
-            ttk.Checkbutton(ctl, text="🔊 Tiếng", variable=self.audio_on,
+            ttk.Checkbutton(ctl, text="🔊", variable=self.audio_on,
                             command=self._audio_changed).pack(side="right", padx=2)
 
+        # hàng Mark In / Out / Duration
         mark = ttk.Frame(pf)
-        mark.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        mark.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         ttk.Button(mark, text="[ Mark In (I)", command=self.mark_in).pack(side="left", padx=2)
         self.in_var = tk.StringVar()
-        e_in = ttk.Entry(mark, textvariable=self.in_var, width=12, justify="center", font=("Consolas", 10))
+        e_in = ttk.Entry(mark, textvariable=self.in_var, width=11, justify="center", font=("Consolas", 10))
         e_in.pack(side="left", padx=2)
         ttk.Button(mark, text="Tới In", width=6, command=lambda: self.goto(self.cur.tin if self.cur else None)).pack(side="left")
-        ttk.Button(mark, text="Mark Out (O) ]", command=self.mark_out).pack(side="left", padx=(12, 2))
+        ttk.Button(mark, text="Mark Out (O) ]", command=self.mark_out).pack(side="left", padx=(10, 2))
         self.out_var = tk.StringVar()
-        e_out = ttk.Entry(mark, textvariable=self.out_var, width=12, justify="center", font=("Consolas", 10))
+        e_out = ttk.Entry(mark, textvariable=self.out_var, width=11, justify="center", font=("Consolas", 10))
         e_out.pack(side="left", padx=2)
         ttk.Button(mark, text="Tới Out", width=7, command=lambda: self.goto(self.cur.tout if self.cur else None)).pack(side="left")
-        ttk.Label(mark, text="Duration", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(14, 4))
+        ttk.Label(mark, text="Duration", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(10, 4))
         self.dur_var = tk.StringVar()
-        e_dur = ttk.Entry(mark, textvariable=self.dur_var, width=12, justify="center", font=("Consolas", 10))
+        e_dur = ttk.Entry(mark, textvariable=self.dur_var, width=11, justify="center", font=("Consolas", 10))
         e_dur.pack(side="left", padx=2)
         for e, which in ((e_in, "in"), (e_out, "out"), (e_dur, "dur")):
             e.bind("<Return>", lambda ev, w=which: self.entry_commit(w))
             e.bind("<FocusOut>", lambda ev, w=which: self.entry_commit(w))
+
+        # hàng thao tác + tên file ra
         act = ttk.Frame(pf)
         act.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         ttk.Button(act, text="▶ Xem đoạn In→Out", command=self.play_selection).pack(side="left", padx=2)
@@ -1131,46 +1203,81 @@ class App:
         self.kf_btns = [ttk.Button(act, text="In → keyframe trước", command=lambda: self.snap_in(False)),
                         ttk.Button(act, text="In → keyframe sau", command=lambda: self.snap_in(True))]
         for b in self.kf_btns:
-            b.pack(side="left", padx=(12, 2) if b is self.kf_btns[0] else 2)
+            b.pack(side="left", padx=(10, 2) if b is self.kf_btns[0] else 2)
         nm = ttk.Frame(pf)
-        nm.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        nm.grid(row=6, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(nm, text="Tên file ra", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(2, 6))
         self.name_var = tk.StringVar()
-        self.name_entry = ttk.Entry(nm, textvariable=self.name_var, width=40)
-        self.name_entry.pack(side="left", padx=2)
+        self.name_entry = ttk.Entry(nm, textvariable=self.name_var)
+        self.name_entry.pack(side="left", padx=2, fill="x", expand=True)
         self.name_iid = None                    # file mà ô tên đang thuộc về
         self.name_entry.bind("<Return>", lambda e: self.commit_name())
         self.name_entry.bind("<FocusOut>", lambda e: self.commit_name())
         ttk.Button(nm, text="Tự động", width=8, command=self.reset_name).pack(side="left", padx=4)
         self.name_hint = tk.StringVar()
         ttk.Label(nm, textvariable=self.name_hint, style="Hint.TLabel").pack(side="left", padx=4)
+        # dòng cảnh báo keyframe: chỉ hiện khi có nội dung
         self.kf_var = tk.StringVar()
         self.kf_lbl = ttk.Label(pf, textvariable=self.kf_var, wraplength=self.px(560), justify="left")
         self.kf_lbl.grid(row=7, column=0, sticky="w", pady=(4, 0))
-        ttk.Label(pf, text=f"Timecode HH:MM:SS:FF ({TC_FPS} frame/giây; gõ '90' = 90 giây). Nhập In + Out → tự tính Duration; "
-                           "nhập In + Duration → tự điền Out.\nPhím tắt: Space=Play/Pause · I / O=Mark In/Out · ←/→=±1 frame · "
-                           "Shift+←/→=±1s · Ctrl+←/→=±10s · Home/End=tới In/Out",
-                  style="Hint.TLabel").grid(row=8, column=0, sticky="w", pady=(4, 0))
+        self.kf_lbl.grid_remove()
 
-    def _add_combo(self, parent, row, label, key, values, editable=False, width=26):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 6))
+        def _kf_vis(*_):
+            if self.kf_var.get():
+                self.kf_lbl.grid()
+            else:
+                self.kf_lbl.grid_remove()
+        self.kf_var.trace_add("write", _kf_vis)
+        pf.bind("<Configure>", lambda e: self.kf_lbl.configure(wraplength=max(e.width - self.px(20), 200)))
+        return pf
+
+    def _hold_button(self, parent, text, delta, fast, width=7, delay=350, interval=90):
+        """Nút tua: bấm = tua 1 lần, giữ chuột = lặp liên tục tới khi thả. delta (giây) có thể là hàm."""
+        b = ttk.Button(parent, text=text, width=width)
+        st = {"after": None}
+
+        def amount():
+            return delta() if callable(delta) else delta
+
+        def tick():
+            self.nudge(amount(), fast)
+            st["after"] = self.root.after(interval, tick)
+
+        def press(_e):
+            if b.instate(["disabled"]):
+                return
+            self.nudge(amount(), fast)
+            st["after"] = self.root.after(delay, tick)
+
+        def release(_e):
+            if st["after"] is not None:
+                self.root.after_cancel(st["after"])
+                st["after"] = None
+                if fast and self.cur and self.cur.info:
+                    self.seek(self.pos)            # thả chuột -> hiện đúng frame (seek chính xác)
+
+        b.bind("<ButtonPress-1>", press, add="+")
+        b.bind("<ButtonRelease-1>", release, add="+")
+        return b
+
+    def _add_combo(self, parent, row, label, key, values, editable=False, width=24):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=1, padx=(0, 6))
         var = tk.StringVar(value=DEFAULT_SETTINGS[key])
         cb = ttk.Combobox(parent, textvariable=var, values=values, width=width,
                           state="normal" if editable else "readonly")
-        cb.grid(row=row, column=1, sticky="ew", pady=2)
+        cb.grid(row=row, column=1, sticky="ew", pady=1)
         var.trace_add("write", self._on_setting_change)
         self.vars[key] = var
         return cb
 
     def _build_settings(self, parent):
-        sf = ttk.LabelFrame(parent, text=" Thông số file thành phẩm ", padding=8)
-        sf.grid(row=0, column=1, sticky="ns")
+        sf = ttk.LabelFrame(parent, text=" Thông số file thành phẩm ", padding=6)
         sf.columnconfigure(1, weight=1)
 
         ttk.Label(sf, text="Profile").grid(row=0, column=0, sticky="w", pady=2)
         self.profile_var = tk.StringVar()
         self.profile_cb = ttk.Combobox(sf, textvariable=self.profile_var, state="readonly",
-                                       values=list(self.profiles), width=32)
+                                       values=list(self.profiles), width=30)
         self.profile_cb.grid(row=0, column=1, sticky="ew", pady=2)
         self.profile_cb.bind("<<ComboboxSelected>>", lambda e: self._apply_profile(self.profile_var.get()))
         pb = ttk.Frame(sf)
@@ -1181,7 +1288,7 @@ class App:
         self.mod_var = tk.StringVar()
         ttk.Label(pb, textvariable=self.mod_var, foreground="#b54708").pack(side="left", padx=6)
 
-        ttk.Separator(sf).grid(row=2, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Separator(sf).grid(row=2, column=0, columnspan=2, sticky="ew", pady=3)
         self.vcodec_cb = self._add_combo(sf, 3, "Video codec", "vcodec", self._vcodec_values())
         self._add_combo(sf, 4, "Video size", "size", SIZES, editable=True)
         self._add_combo(sf, 5, "Bitrate", "bitrate", BITRATES, editable=True)
@@ -1201,14 +1308,72 @@ class App:
         ttk.Checkbutton(sf, text="Cắt chính xác từng frame (encode lại video)",
                         variable=self.vars["accurate"]).grid(row=16, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.hint_var = tk.StringVar()
-        ttk.Label(sf, textvariable=self.hint_var, wraplength=self.px(330), justify="left",
-                  foreground="#0b4a8f").grid(row=17, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(sf, textvariable=self.hint_var, wraplength=self.px(300), justify="left",
+                  foreground="#0b4a8f").grid(row=17, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        sf.rowconfigure(18, weight=1)
+        self._build_calc(sf, 19)
+        return sf
+
+    def _build_calc(self, parent, row):
+        """Máy tính timecode: nhập 2 trong 3 ô (Time 1, Time 2, Tổng) rồi bấm Tính để ra ô còn lại."""
+        cf = ttk.LabelFrame(parent, text=" Tính timecode (nhập 2 ô, bấm Tính ra ô còn lại) ", padding=(6, 2, 6, 4))
+        cf.grid(row=row, column=0, columnspan=2, sticky="sew", pady=(6, 0))
+        self.calc_vars = {}
+        for c, (key, label) in enumerate((("t1", "Time 1"), ("t2", "Time 2"), ("sum", "Tổng (Sum)"))):
+            cf.columnconfigure(c, weight=1)
+            ttk.Label(cf, text=label).grid(row=0, column=c)
+            var = tk.StringVar()
+            e = ttk.Entry(cf, textvariable=var, width=11, justify="center", font=("Consolas", 10))
+            e.grid(row=1, column=c, sticky="ew", padx=2)
+            e.bind("<Return>", lambda ev: self.calc_run())
+            self.calc_vars[key] = var
+        bf = ttk.Frame(cf)
+        bf.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        ttk.Button(bf, text="Tính", style="Accent.TButton", width=8, command=self.calc_run).pack(side="left")
+        ttk.Button(bf, text="Xoá", width=6, command=self.calc_clear).pack(side="left", padx=6)
+        self.calc_msg = tk.StringVar()
+        self.calc_lbl = ttk.Label(bf, textvariable=self.calc_msg, style="Hint.TLabel", wraplength=self.px(200),
+                                  justify="left")
+        self.calc_lbl.pack(side="left", padx=2)
+
+    def calc_clear(self):
+        for v in self.calc_vars.values():
+            v.set("")
+        self.calc_msg.set("")
+
+    def calc_run(self):
+        names = {"t1": "Time 1", "t2": "Time 2", "sum": "Tổng"}
+        vals = {}
+        for k, v in self.calc_vars.items():
+            text = v.get().strip()
+            if text:
+                t = parse_tc(text)
+                if t is None:
+                    self.calc_msg.set(f"'{text}' ở ô {names[k]} không đúng định dạng timecode.")
+                    return
+                vals[k] = int(round(t * TC_FPS))          # tính theo frame để không lệch
+        if len(vals) < 2:
+            self.calc_msg.set("Cần nhập ít nhất 2 ô.")
+            return
+        if len(vals) == 3 or "t1" in vals and "t2" in vals:
+            target, res = "sum", vals["t1"] + vals["t2"]
+        elif "t1" in vals:
+            target, res = "t2", vals["sum"] - vals["t1"]
+        else:
+            target, res = "t1", vals["sum"] - vals["t2"]
+        if res < 0:
+            self.calc_msg.set("Kết quả âm: Tổng phải lớn hơn hoặc bằng Time còn lại.")
+            return
+        self.calc_vars[target].set(fmt_tc(res / TC_FPS))
+        for k, v in vals.items():
+            self.calc_vars[k].set(fmt_tc(v / TC_FPS))
+        self.calc_msg.set(f"{names[target]} = {fmt_tc(res / TC_FPS)}")
 
     def _build_output(self, root):
-        of = ttk.Frame(root, padding=(8, 4, 8, 8))
+        of = ttk.Frame(root, padding=(8, 4, 8, 6))
         of.grid(row=3, column=0, sticky="ew")
         of.columnconfigure(1, weight=1)
-        self.same_dir_var = tk.BooleanVar(value=self.config.get("same_dir", True))
+        self.same_dir_var = tk.BooleanVar(value=self.config.get("same_dir", False))
         self.out_dir_var = tk.StringVar(value=self.config.get("out_dir", ""))
         self.suffix_var = tk.StringVar(value=self.config.get("suffix", "_cut"))
         self.suffix_var.trace_add("write", lambda *_: self._suffix_changed())
@@ -1410,8 +1575,10 @@ class App:
             new.append((iid, it))
         self._renumber()
         threading.Thread(target=self._probe_worker, args=(new,), daemon=True).start()
-        if not self.tree.selection() and new:
+        if new:                                   # chọn + nạp xem trước file mới thêm vào
             self.tree.selection_set(new[0][0])
+            self.tree.focus(new[0][0])
+            self.tree.see(new[0][0])
 
     def _probe_worker(self, pairs):
         for iid, it in pairs:
@@ -1441,6 +1608,26 @@ class App:
         self.tree.item(iid, values=self._row_values(it, no))
         tag = {"done": "done", "error": "error", "running": "running"}.get(it.state, "")
         self.tree.item(iid, tags=(tag,) if tag else ())
+        self.update_sel_total()
+
+    def update_sel_total(self):
+        """Chọn từ 2 file trở lên -> hiện tổng độ dài các đoạn In→Out (thời lượng sau khi join)."""
+        if not hasattr(self, "sel_total_var"):
+            return
+        sel = [i for i in self.tree.selection() if i in self.items]
+        if len(sel) < 2:
+            self.sel_total_var.set("")
+            return
+        total, unread = 0.0, 0
+        for i in sel:
+            it = self.items[i]
+            if it.info:
+                s, e = it.clip_range()
+                total += max(e - s, 0.0)
+            else:
+                unread += 1
+        self.sel_total_var.set(f"Chọn {len(sel)} clip → join: {fmt_tc(total)}"
+                               + (f" ({unread} chưa đọc)" if unread else ""))
 
     def remove_selected(self):
         if self.running:
@@ -1452,6 +1639,7 @@ class App:
             self.tree.delete(iid)
             self.items.pop(iid, None)
         self._renumber()
+        self.update_sel_total()
 
     def clear_all(self):
         if self.running or not self.items:
@@ -1511,10 +1699,11 @@ class App:
         self._update_kf_ui()
 
     def on_select(self, _=None):
-        sel = self.tree.selection()
-        if not sel:
+        self.update_sel_total()
+        chosen = set(self.tree.selection())
+        if not chosen:
             return
-        iid = sel[0]
+        iid = [i for i in self.tree.get_children() if i in chosen][-1]   # chọn nhiều -> xem trước clip cuối
         if iid == self.cur_iid:
             return
         self.load_item(iid)
@@ -1764,6 +1953,11 @@ class App:
         if self.cur and self.cur.info:
             self.seek(self.pos + n * self._frame_step())
             self.root.after(120, lambda: self.seek(self.pos))
+
+    def nudge(self, delta, fast=False):
+        """Tua tương đối delta giây (dùng cho các nút giữ chuột)."""
+        if self.cur and self.cur.info:
+            self.seek(self.pos + delta, fast=fast)
 
     def jump(self, sec):
         if self.cur and self.cur.info:
@@ -2141,7 +2335,7 @@ class App:
             clips.append((iid, it, s, e))
         total = sum(e - s for _, _, s, e in clips)
         S = self.current_settings()
-        auto = f"{os.path.splitext(clips[0][1].name)[0]}_join.{resolve_container(S, clips[0][1].path)}"
+        auto = f"{os.path.splitext(clips[0][1].name)[0]}{self.suffix_var.get()}.{resolve_container(S, clips[0][1].path)}"
         ok, join_name = self._ask_join(
             f"Ghép {len(clips)} đoạn thành 1 file, tổng thời lượng {fmt_tc(total)}:\n\n" +
             "\n".join(f"{n}. {it.name}  [{fmt_tc(s)} → {fmt_tc(e)}]" for n, (_, it, s, e) in enumerate(clips[:12], 1)) +
@@ -2179,7 +2373,7 @@ class App:
         var = tk.StringVar()
         entry = ttk.Entry(row, textvariable=var, width=44)
         entry.pack(side="left", fill="x", expand=True)
-        ttk.Label(frm, text=f"Để trống = tự đặt: {auto_name}  (không cần gõ đuôi file)",
+        ttk.Label(frm, text=f"Để trống = tự đặt: {auto_name}  (không gõ đuôi file; hậu tố tên file sẽ được gắn thêm vào tên bạn gõ)",
                   style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
         result = {"ok": False}
 
@@ -2203,15 +2397,13 @@ class App:
         return result["ok"], clean_filename(var.get()) if result["ok"] else ""
 
     def _run_join(self, pairs, S, out_cfg, join_name=""):
-        same_dir, out_dir, _ = out_cfg
+        same_dir, out_dir, suffix = out_cfg
         iids = [i for i, _ in pairs]
         items = [it for _, it in pairs]
         folder = os.path.dirname(items[0].path) if same_dir else out_dir
         cont = resolve_container(S, items[0].path)
-        if join_name:
-            out_path = unique_path(folder, join_name, "", cont)
-        else:
-            out_path = unique_path(folder, os.path.splitext(items[0].name)[0], "_join", cont)
+        stem = join_name or os.path.splitext(items[0].name)[0]
+        out_path = unique_path(folder, stem, suffix, cont)
         graph_path = os.path.join(tempfile.gettempdir(), f"trimfile_join_{os.getpid()}.txt")
         done = fails = 0
         try:
@@ -2362,8 +2554,8 @@ class App:
             self.total_bar["value"] = 1000 if not stopped else self.total_bar["value"]
             msg = f"Hoàn tất: {done}/{total} file" + (f", {fails} lỗi" if fails else "") + (" (đã dừng)" if stopped else "")
             self.status_var.set(msg)
-            if not stopped and not fails:
-                self.root.bell()
+            if not stopped:
+                play_ting(self.root)
             return
         iid, n, total = ev[2], ev[3], ev[4]
         it = self.items.get(iid)
